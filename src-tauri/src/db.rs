@@ -13,7 +13,7 @@ use uuid::Uuid;
 
 pub type Result<T> = std::result::Result<T, String>;
 const DB_NAME: &str = "mitei.sqlite3";
-const SCHEMA_VERSION: i64 = 3;
+const SCHEMA_VERSION: i64 = 4;
 const APP_ID: i64 = 0x4d495445;
 
 pub fn error(err: impl std::fmt::Display) -> String {
@@ -118,10 +118,18 @@ impl ListAppearance {
     }
 }
 
+#[derive(Serialize, Deserialize)]
+pub struct DateMark {
+    date: String,
+    color: String,
+}
+
 #[derive(Serialize)]
+#[serde(rename_all = "camelCase")]
 pub struct Snapshot {
     pub tasks: Vec<Task>,
     pub lists: Vec<List>,
+    pub date_marks: Vec<DateMark>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -129,6 +137,8 @@ pub struct Backup {
     version: i64,
     tasks: Vec<Task>,
     lists: Vec<List>,
+    #[serde(default, rename = "dateMarks")]
+    date_marks: Vec<DateMark>,
 }
 
 #[derive(Serialize)]
@@ -225,6 +235,15 @@ impl Database {
             if current <= 2 {
                 tx.execute_batch("ALTER TABLE tasks ADD COLUMN files TEXT NOT NULL DEFAULT '[]';")
                     .map_err(error)?;
+            }
+            if current <= 3 {
+                tx.execute_batch(
+                    "CREATE TABLE calendar_marks (
+                        date TEXT PRIMARY KEY NOT NULL,
+                        color TEXT NOT NULL CHECK(color IN ('blue','green','amber','rose'))
+                    );",
+                )
+                .map_err(error)?;
                 tx.pragma_update(None, "user_version", SCHEMA_VERSION)
                     .map_err(error)?;
             }
@@ -385,7 +404,50 @@ pub fn snapshot(conn: &Connection) -> Result<Snapshot> {
     Ok(Snapshot {
         tasks: tasks(conn, false)?,
         lists: lists(conn)?,
+        date_marks: date_marks(conn)?,
     })
+}
+
+fn date_marks(conn: &Connection) -> Result<Vec<DateMark>> {
+    conn.prepare("SELECT date,color FROM calendar_marks ORDER BY date")
+        .map_err(error)?
+        .query_map([], |row| {
+            Ok(DateMark {
+                date: row.get(0)?,
+                color: row.get(1)?,
+            })
+        })
+        .map_err(error)?
+        .collect::<rusqlite::Result<_>>()
+        .map_err(error)
+}
+
+fn validate_date_mark(date: &str, color: Option<&str>) -> Result<()> {
+    if date.len() != 10
+        || !NaiveDate::parse_from_str(date, "%Y-%m-%d")
+            .is_ok_and(|parsed| parsed.format("%Y-%m-%d").to_string() == date)
+    {
+        return Err("标记日期格式应为 YYYY-MM-DD。".into());
+    }
+    if color.is_some_and(|color| !matches!(color, "blue" | "green" | "amber" | "rose")) {
+        return Err("标记颜色无效。".into());
+    }
+    Ok(())
+}
+
+pub fn set_date_mark(conn: &Connection, date: &str, color: Option<&str>) -> Result<()> {
+    validate_date_mark(date, color)?;
+    if let Some(color) = color {
+        conn.execute(
+            "INSERT INTO calendar_marks(date,color) VALUES (?1,?2)
+             ON CONFLICT(date) DO UPDATE SET color=excluded.color",
+            params![date, color],
+        )
+    } else {
+        conn.execute("DELETE FROM calendar_marks WHERE date=?1", [date])
+    }
+    .map_err(error)?;
+    Ok(())
 }
 
 fn ensure_updated(rows: usize) -> Result<()> {
@@ -491,6 +553,7 @@ pub fn export(conn: &Connection) -> Result<Backup> {
         version: SCHEMA_VERSION,
         tasks: tasks(conn, true)?,
         lists: lists(conn)?,
+        date_marks: date_marks(conn)?,
     })
 }
 
@@ -551,6 +614,14 @@ pub fn import(conn: &mut Connection, backup: Backup) -> Result<Imported> {
             params![task.id,fields.title,fields.notes,list,fields.priority,fields.due_date,fields.remind_at,
                 task.created_at,task.updated_at,task.completed_at,task.deleted_at,serde_json::to_string(&fields.files).map_err(error)?],
         ).map_err(error)?;
+    }
+    for mark in backup.date_marks {
+        validate_date_mark(&mark.date, Some(&mark.color))?;
+        tx.execute(
+            "INSERT INTO calendar_marks(date,color) VALUES (?1,?2) ON CONFLICT(date) DO NOTHING",
+            params![mark.date, mark.color],
+        )
+        .map_err(error)?;
     }
     tx.commit().map_err(error)?;
     Ok(result)
@@ -744,6 +815,50 @@ mod tests {
             1
         );
         assert!(snapshot(&target).unwrap().tasks[0].fields.files.is_empty());
+    }
+
+    #[test]
+    fn upgrades_version_three_and_round_trips_date_marks() {
+        let dir = tempfile::tempdir().unwrap();
+        let database = Database::init(dir.path(), dir.path()).unwrap();
+        let old = database.open().unwrap();
+        let mut fields = sample(None);
+        fields.files.push(FileLink {
+            name: "报告.pdf".into(),
+            target: r"C:\资料\报告.pdf".into(),
+        });
+        save(&old, None, fields.clone()).unwrap();
+        old.execute_batch("DROP TABLE calendar_marks; PRAGMA user_version=3;")
+            .unwrap();
+        drop(old);
+
+        let conn = database.open().unwrap();
+        let data = snapshot(&conn).unwrap();
+        assert!(data.date_marks.is_empty());
+        assert_eq!(data.tasks[0].fields.files, fields.files);
+        assert!(set_date_mark(&conn, "2027-02-29", Some("blue")).is_err());
+        assert!(set_date_mark(&conn, "2028-02-29", Some("invalid")).is_err());
+        set_date_mark(&conn, "2028-02-29", Some("blue")).unwrap();
+        set_date_mark(&conn, "2028-02-29", Some("green")).unwrap();
+        set_date_mark(&conn, "2028-03-01", Some("amber")).unwrap();
+
+        let json = serde_json::to_string(&export(&conn).unwrap()).unwrap();
+        let other = tempfile::tempdir().unwrap();
+        let mut restored = Database::init(other.path(), other.path())
+            .unwrap()
+            .open()
+            .unwrap();
+        set_date_mark(&restored, "2028-03-01", Some("rose")).unwrap();
+        import(&mut restored, serde_json::from_str(&json).unwrap()).unwrap();
+        let marks = snapshot(&restored).unwrap().date_marks;
+        assert_eq!(marks.len(), 2);
+        assert_eq!(
+            (marks[0].date.as_str(), marks[0].color.as_str()),
+            ("2028-02-29", "green")
+        );
+        assert_eq!(marks[1].color, "rose");
+        set_date_mark(&restored, "2028-02-29", None).unwrap();
+        assert_eq!(snapshot(&restored).unwrap().date_marks.len(), 1);
     }
 
     #[cfg(windows)]

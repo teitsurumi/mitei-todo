@@ -258,7 +258,7 @@ pub fn autostart(app: &AppHandle, enabled: bool) -> Result<()> {
     }
 }
 
-pub fn settings(app: &AppHandle, directory: String) -> Result<Settings> {
+pub fn settings(app: &AppHandle, directory: String, theme: crate::Theme) -> Result<Settings> {
     let desktop = app.state::<Desktop>();
     let prefs = desktop.floating.lock().map_err(error)?;
     Ok(Settings {
@@ -269,6 +269,7 @@ pub fn settings(app: &AppHandle, directory: String) -> Result<Settings> {
         opacity: prefs.opacity,
         auto_hide_floating: prefs.auto_hide_floating,
         reveal_delay_seconds: prefs.reveal_delay_seconds.clamp(1, 10),
+        theme,
     })
 }
 

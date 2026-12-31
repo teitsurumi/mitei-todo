@@ -4,9 +4,11 @@ mod task_links;
 mod windows;
 
 use db::{Database, Result, Storage, error};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use std::{
+    fs::File,
     io::{Read, Write},
+    path::{Path, PathBuf},
     sync::Mutex,
 };
 use tauri::{AppHandle, Emitter, Manager, State};
@@ -71,6 +73,14 @@ fn sync_reminders(_app: &AppHandle, _conn: &rusqlite::Connection) -> Result<()> 
 async fn load_tasks(storage: State<'_, Storage>) -> Result<db::Snapshot> {
     let conn = storage.0.lock().map_err(error)?.open()?;
     db::snapshot(&conn)
+}
+
+#[tauri::command]
+async fn set_date_mark(app: AppHandle, date: String, color: Option<String>) -> Result<()> {
+    let conn = app.state::<Storage>().0.lock().map_err(error)?.open()?;
+    db::set_date_mark(&conn, &date, color.as_deref())?;
+    let _ = app.emit("tasks-changed", ());
+    Ok(())
 }
 
 #[tauri::command]
@@ -166,6 +176,48 @@ async fn backup_import(app: AppHandle) -> Result<Option<Outcome<db::Imported>>> 
     change(&app, |conn| db::import(conn, backup)).map(Some)
 }
 
+#[derive(Clone, Copy, Default, Deserialize, Serialize)]
+#[serde(rename_all = "lowercase")]
+enum Theme {
+    #[default]
+    Light,
+    Dark,
+}
+
+struct Appearance {
+    path: PathBuf,
+    theme: Mutex<Theme>,
+}
+
+impl Appearance {
+    fn load(config: &Path) -> Self {
+        let path = config.join("theme.json");
+        let theme = File::open(&path)
+            .ok()
+            .and_then(|file| serde_json::from_reader(file).ok())
+            .unwrap_or_default();
+        Self {
+            path,
+            theme: Mutex::new(theme),
+        }
+    }
+}
+
+#[tauri::command]
+async fn set_theme(app: AppHandle, appearance: State<'_, Appearance>, theme: Theme) -> Result<()> {
+    {
+        let mut current = appearance.theme.lock().map_err(error)?;
+        let dir = appearance.path.parent().ok_or("配置目录无效。")?;
+        let mut temporary = tempfile::NamedTempFile::new_in(dir).map_err(error)?;
+        serde_json::to_writer(&mut temporary, &theme).map_err(error)?;
+        temporary.as_file().sync_all().map_err(error)?;
+        temporary.persist(&appearance.path).map_err(error)?;
+        *current = theme;
+    }
+    let _ = app.emit("settings-changed", ());
+    Ok(())
+}
+
 #[derive(Serialize)]
 #[serde(rename_all = "camelCase")]
 struct Settings {
@@ -176,10 +228,16 @@ struct Settings {
     opacity: u8,
     auto_hide_floating: bool,
     reveal_delay_seconds: u8,
+    theme: Theme,
 }
 
 #[tauri::command]
-async fn get_settings(_app: AppHandle, storage: State<'_, Storage>) -> Result<Settings> {
+async fn get_settings(
+    _app: AppHandle,
+    storage: State<'_, Storage>,
+    appearance: State<'_, Appearance>,
+) -> Result<Settings> {
+    let theme = *appearance.theme.lock().map_err(error)?;
     let directory = storage
         .0
         .lock()
@@ -188,7 +246,7 @@ async fn get_settings(_app: AppHandle, storage: State<'_, Storage>) -> Result<Se
         .display()
         .to_string();
     #[cfg(windows)]
-    return windows::settings(&_app, directory);
+    return windows::settings(&_app, directory, theme);
     #[cfg(not(windows))]
     Ok(Settings {
         platform: if cfg!(target_os = "android") {
@@ -202,6 +260,7 @@ async fn get_settings(_app: AppHandle, storage: State<'_, Storage>) -> Result<Se
         opacity: 94,
         auto_hide_floating: false,
         reveal_delay_seconds: 2,
+        theme,
     })
 }
 
@@ -357,6 +416,7 @@ pub fn run() {
             let config = app.path().app_config_dir()?;
             let data = app.path().app_local_data_dir()?;
             app.manage(Storage(Mutex::new(Database::init(&data, &config)?)));
+            app.manage(Appearance::load(&config));
             #[cfg(windows)]
             windows::setup(app, &config)?;
             #[cfg(target_os = "android")]
@@ -378,6 +438,7 @@ pub fn run() {
         })
         .invoke_handler(tauri::generate_handler![
             load_tasks,
+            set_date_mark,
             save_task,
             task_links::pick_task_files,
             task_links::open_task_link,
@@ -386,6 +447,7 @@ pub fn run() {
             backup_export,
             backup_import,
             get_settings,
+            set_theme,
             move_data,
             set_autostart,
             toggle_floating,
