@@ -1,0 +1,3 @@
+-keep class app.mitei.reminders.ReminderPlugin { *; }
+-keep class app.mitei.reminders.ReminderPayload { *; }
+-keep class app.mitei.reminders.ReminderArgs { *; }

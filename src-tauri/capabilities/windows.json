@@ -1,0 +1,7 @@
+{
+  "identifier": "windows",
+  "description": "Desktop floating window focus and dragging",
+  "platforms": ["windows"],
+  "windows": ["floating"],
+  "permissions": ["core:window:allow-is-focused", "core:window:allow-start-dragging"]
+}

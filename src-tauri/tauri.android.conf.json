@@ -1,0 +1,8 @@
+{
+  "identifier": "com.administrator.miteitodo",
+  "bundle": {
+    "android": {
+      "minSdkVersion": 24
+    }
+  }
+}
