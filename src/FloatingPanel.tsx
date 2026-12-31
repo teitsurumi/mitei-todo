@@ -20,6 +20,7 @@ export function FloatingPanel({ settings, children, feedback, showMain, hide }: 
   settings: Settings | null; children: ReactNode; feedback: ReactNode; showMain: () => void; hide: () => void;
 }) {
   const [focused, setFocused] = useState(false);
+  const [ignoreDragFocus, setIgnoreDragFocus] = useState(false);
   const [hovering, setHovering] = useState(false);
   const [expanded, setExpanded] = useState(false);
   const [resizeError, setResizeError] = useState("");
@@ -28,7 +29,7 @@ export function FloatingPanel({ settings, children, feedback, showMain, hide }: 
   const resize = useRef(Promise.resolve());
   const autoHide = settings?.autoHideFloating ?? false;
   const delay = settings?.revealDelaySeconds ?? 2;
-  const interested = focused || hovering;
+  const interested = hovering || (focused && !ignoreDragFocus);
   const compact = autoHide && !resizeError && !expanded;
   const counting = compact && interested && !pointerHeld;
   const ready = settings !== null;
@@ -43,8 +44,11 @@ export function FloatingPanel({ settings, children, feedback, showMain, hide }: 
       if (cancelled) return;
       setFocused(active);
       if (!active) {
+        setIgnoreDragFocus(false);
         setHovering(false);
         setExpanded(false);
+      } else if (gesture.current?.dragging) {
+        setIgnoreDragFocus(true);
       }
     });
     void subscription.then(async () => {
@@ -93,14 +97,17 @@ export function FloatingPanel({ settings, children, feedback, showMain, hide }: 
     void queueDrag(current, "start");
   }
 
-  function moved(event: PointerEvent<HTMLButtonElement>, current: LauncherGesture) {
-    return Math.hypot(event.screenX - current.x, event.screenY - current.y) >= 4;
+  function updateDrag(event: PointerEvent<HTMLButtonElement>, current: LauncherGesture) {
+    if (current.dragging || Math.hypot(event.screenX - current.x, event.screenY - current.y) < 4) return;
+    current.dragging = true;
+    // Windows can keep the launcher focused after the pointer leaves a drag.
+    setIgnoreDragFocus(true);
   }
 
   function movePointer(event: PointerEvent<HTMLButtonElement>) {
     const current = gesture.current;
     if (!current || current.ending || current.pointerId !== event.pointerId) return;
-    current.dragging ||= moved(event, current);
+    updateDrag(event, current);
     if (!current.dragging || current.movePending) return;
     current.movePending = true;
     void queueDrag(current, "move").finally(() => { current.movePending = false; });
@@ -110,13 +117,20 @@ export function FloatingPanel({ settings, children, feedback, showMain, hide }: 
     const current = gesture.current;
     if (!current || current.ending || current.pointerId !== event.pointerId) return;
     current.ending = true;
-    current.dragging ||= !cancelled && moved(event, current);
-    if (current.dragging && !cancelled) void queueDrag(current, "move");
+    if (!cancelled) {
+      updateDrag(event, current);
+      if (current.dragging) void queueDrag(current, "move");
+    }
     void queueDrag(current, "end").then(() => {
       gesture.current = null;
       setPointerHeld(false);
-      if (!current.dragging && !cancelled) setExpanded(true);
+      if (!current.dragging && !cancelled) activateLauncher();
     });
+  }
+
+  function activateLauncher() {
+    setIgnoreDragFocus(false);
+    setExpanded(true);
   }
 
   return <div className="floating-window" data-compact={compact}
@@ -127,7 +141,7 @@ export function FloatingPanel({ settings, children, feedback, showMain, hide }: 
       title={`停留 ${delay} 秒展开悬浮窗，按住可拖动`}
       onPointerDown={startPointer} onPointerMove={movePointer} onPointerUp={endPointer}
       onPointerCancel={(event) => endPointer(event, true)} onLostPointerCapture={(event) => endPointer(event, true)}
-      onClick={(event) => { if (event.detail === 0 && !gesture.current) setExpanded(true); }}>
+      onClick={(event) => { if (event.detail === 0 && !gesture.current) activateLauncher(); }}>
       <span className="launcher-orb" aria-hidden="true">
         <span className="launcher-glint" />
         <span className="launcher-crt" />
