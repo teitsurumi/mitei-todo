@@ -188,6 +188,13 @@ pub fn setup(app: &mut App, config: &Path) -> Result<()> {
         show_main(app.handle())?;
     }
 
+    let floating_app = app.handle().clone();
+    tauri::async_runtime::spawn_blocking(move || {
+        if let Err(err) = show_floating(&floating_app, false) {
+            eprintln!("Unable to show floating window at startup: {err}");
+        }
+    });
+
     let handle = app.handle().clone();
     std::thread::spawn(move || {
         loop {
@@ -467,6 +474,20 @@ fn place(window: &WebviewWindow, position: Option<(i32, i32)>, auto_hide: bool) 
 }
 
 pub fn toggle_floating(app: &AppHandle) -> Result<()> {
+    if let Some(window) = app.get_webview_window("floating")
+        && window.is_visible().map_err(error)?
+    {
+        save_position(app);
+        return window.hide().map_err(error);
+    }
+    show_floating(app, true)
+}
+
+fn show_floating(app: &AppHandle, focused: bool) -> Result<()> {
+    if let Some(window) = app.get_webview_window("floating") {
+        return window.show().map_err(error);
+    }
+
     let desktop = app.state::<Desktop>();
     let (position, pinned, auto_hide) = {
         let prefs = desktop.floating.lock().map_err(error)?;
@@ -476,13 +497,6 @@ pub fn toggle_floating(app: &AppHandle) -> Result<()> {
             prefs.auto_hide_floating,
         )
     };
-    if let Some(window) = app.get_webview_window("floating") {
-        if window.is_visible().map_err(error)? {
-            save_position(app);
-            return window.hide().map_err(error);
-        }
-        return window.show().map_err(error);
-    }
     let window = WebviewWindowBuilder::new(app, "floating", WebviewUrl::App("index.html".into()))
         .title("Mitei Todo · 待办时间线")
         .inner_size(340.0, 420.0)
@@ -492,6 +506,7 @@ pub fn toggle_floating(app: &AppHandle) -> Result<()> {
         .transparent(true)
         .skip_taskbar(true)
         .always_on_top(pinned)
+        .focused(focused)
         .visible(false)
         .build()
         .map_err(error)?;
