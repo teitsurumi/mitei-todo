@@ -287,6 +287,25 @@ async fn resize_floating(window: tauri::WebviewWindow, compact: bool) -> Result<
     }
 }
 
+#[derive(serde::Deserialize)]
+#[serde(rename_all = "camelCase")]
+enum FloatingDrag {
+    Start,
+    Move,
+    End,
+}
+
+#[tauri::command]
+async fn drag_floating(window: tauri::WebviewWindow, phase: FloatingDrag) -> Result<()> {
+    #[cfg(windows)]
+    return windows::drag_floating(&window, phase);
+    #[cfg(not(windows))]
+    {
+        let _ = (window, phase);
+        Err("此平台无桌面悬浮窗。".into())
+    }
+}
+
 #[tauri::command]
 async fn show_main(app: AppHandle) -> Result<()> {
     #[cfg(windows)]
@@ -362,6 +381,7 @@ pub fn run() {
             toggle_floating,
             update_floating,
             resize_floating,
+            drag_floating,
             show_main,
             request_reminders
         ])

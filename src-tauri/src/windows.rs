@@ -13,8 +13,8 @@ use std::{
     time::Duration,
 };
 use tauri::{
-    App, AppHandle, Builder, Emitter, LogicalSize, Manager, PhysicalPosition, WebviewUrl,
-    WebviewWindow, WebviewWindowBuilder, WindowEvent, Wry,
+    App, AppHandle, Builder, Emitter, LogicalSize, Manager, Monitor, PhysicalPosition,
+    PhysicalSize, WebviewUrl, WebviewWindow, WebviewWindowBuilder, WindowEvent, Wry,
     menu::{Menu, MenuItem, PredefinedMenuItem},
     tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent},
 };
@@ -51,7 +51,32 @@ struct Desktop {
     path: PathBuf,
     floating: Mutex<FloatingSettings>,
     position_changed: AtomicBool,
-    expanded_size: Mutex<Option<LogicalSize<f64>>>,
+    layout: Mutex<FloatingLayout>,
+}
+
+#[derive(Default)]
+struct FloatingLayout {
+    expanded_size: Option<LogicalSize<f64>>,
+    icon_offset: (f64, f64),
+    drag_offset: Option<PhysicalPosition<f64>>,
+}
+
+impl FloatingLayout {
+    fn icon_position(&self, window: &WebviewWindow) -> Result<PhysicalPosition<i32>> {
+        let mut origin = window.outer_position().map_err(error)?;
+        if self.expanded_size.is_none() && self.icon_offset != (0.0, 0.0) {
+            let scale = window.scale_factor().map_err(error)?;
+            let window_size = window.inner_size().map_err(error)?;
+            let icon = FLOATING_COMPACT.to_physical::<u32>(scale);
+            let x = (self.icon_offset.0 * scale)
+                .min(window_size.width.saturating_sub(icon.width).into());
+            let y = (self.icon_offset.1 * scale)
+                .min(window_size.height.saturating_sub(icon.height).into());
+            origin.x += x.round() as i32;
+            origin.y += y.round() as i32;
+        }
+        Ok(origin)
+    }
 }
 
 impl Desktop {
@@ -90,7 +115,7 @@ pub fn setup(app: &mut App, config: &Path) -> Result<()> {
         path,
         floating: Mutex::new(floating),
         position_changed: AtomicBool::new(false),
-        expanded_size: Mutex::new(None),
+        layout: Mutex::new(FloatingLayout::default()),
     });
 
     let open = MenuItem::with_id(app, "open", "打开主窗口", true, None::<&str>).map_err(error)?;
@@ -267,44 +292,174 @@ pub fn resize_floating(window: &WebviewWindow, compact: bool) -> Result<()> {
         return Err("此操作仅适用于悬浮窗。".into());
     }
     let desktop = window.state::<Desktop>();
-    let mut expanded = desktop.expanded_size.lock().map_err(error)?;
-    if compact && expanded.is_none() {
-        let size = window
-            .inner_size()
-            .map_err(error)?
-            .to_logical(window.scale_factor().map_err(error)?);
+    let mut layout = desktop.layout.lock().map_err(error)?;
+    if compact && layout.expanded_size.is_none() {
+        let scale = window.scale_factor().map_err(error)?;
+        let size = window.inner_size().map_err(error)?.to_logical(scale);
+        let mut anchor = layout.icon_position(window)?;
+        if let Some(monitor) = monitor_at(window, anchor)? {
+            anchor = fit_position(
+                anchor,
+                FLOATING_COMPACT.to_physical(monitor.scale_factor()),
+                &monitor,
+            );
+        }
         window.set_min_size(Some(FLOATING_COMPACT)).map_err(error)?;
         if let Err(err) = window.set_size(FLOATING_COMPACT) {
             let _ = window.set_min_size(Some(FLOATING_MIN));
             return Err(error(err));
         }
-        *expanded = Some(size);
-    } else if !compact && let Some(size) = *expanded {
-        window.set_size(size).map_err(error)?;
-        window.set_min_size(Some(FLOATING_MIN)).map_err(error)?;
-        *expanded = None;
+        layout.expanded_size = Some(size);
+        layout.icon_offset = (0.0, 0.0);
+        window.set_position(anchor).map_err(error)?;
+    } else if !compact && let Some(size) = layout.expanded_size {
+        let anchor = window.outer_position().map_err(error)?;
+        let mut target = size;
+        let mut minimum = FLOATING_MIN;
+        let mut origin = anchor;
+        let mut scale = window.scale_factor().map_err(error)?;
+        if let Some(monitor) = monitor_at(window, anchor)? {
+            scale = monitor.scale_factor();
+            let work = monitor.work_area();
+            let available = work.size.to_logical::<f64>(scale);
+            target = LogicalSize::new(
+                size.width.min(available.width),
+                size.height.min(available.height),
+            );
+            minimum = LogicalSize::new(
+                FLOATING_MIN.width.min(available.width),
+                FLOATING_MIN.height.min(available.height),
+            );
+            let icon = FLOATING_COMPACT.to_physical::<u32>(scale);
+            let panel = target.to_physical::<u32>(scale);
+            origin = PhysicalPosition::new(
+                anchored_axis(
+                    anchor.x,
+                    icon.width,
+                    panel.width,
+                    work.position.x,
+                    work.size.width,
+                ),
+                anchored_axis(
+                    anchor.y,
+                    icon.height,
+                    panel.height,
+                    work.position.y,
+                    work.size.height,
+                ),
+            );
+        }
+        window.set_size(target).map_err(error)?;
+        window.set_position(origin).map_err(error)?;
+        window.set_min_size(Some(minimum)).map_err(error)?;
+        layout.expanded_size = None;
+        layout.drag_offset = None;
+        layout.icon_offset = (
+            f64::from(anchor.x - origin.x) / scale,
+            f64::from(anchor.y - origin.y) / scale,
+        );
+    }
+    desktop.position_changed.store(true, Ordering::Relaxed);
+    Ok(())
+}
+
+pub fn drag_floating(window: &WebviewWindow, phase: crate::FloatingDrag) -> Result<()> {
+    if window.label() != "floating" {
+        return Err("此操作仅适用于悬浮窗。".into());
+    }
+    let desktop = window.state::<Desktop>();
+    let mut layout = desktop.layout.lock().map_err(error)?;
+    if layout.expanded_size.is_none() {
+        return Ok(());
+    }
+    match phase {
+        crate::FloatingDrag::Start => {
+            let cursor = window.cursor_position().map_err(error)?;
+            let origin = window.outer_position().map_err(error)?;
+            layout.drag_offset = Some(PhysicalPosition::new(
+                cursor.x - f64::from(origin.x),
+                cursor.y - f64::from(origin.y),
+            ));
+        }
+        crate::FloatingDrag::Move => {
+            if let Some(offset) = layout.drag_offset {
+                let cursor = window.cursor_position().map_err(error)?;
+                let mut target = PhysicalPosition::new(
+                    (cursor.x - offset.x).round() as i32,
+                    (cursor.y - offset.y).round() as i32,
+                );
+                if let Some(monitor) = monitor_at(
+                    window,
+                    PhysicalPosition::new(cursor.x as i32, cursor.y as i32),
+                )? {
+                    target = fit_position(
+                        target,
+                        FLOATING_COMPACT.to_physical(monitor.scale_factor()),
+                        &monitor,
+                    );
+                }
+                window.set_position(target).map_err(error)?;
+            }
+        }
+        crate::FloatingDrag::End => {
+            layout.drag_offset = None;
+        }
     }
     Ok(())
 }
 
-fn place(window: &WebviewWindow, position: Option<(i32, i32)>) -> Result<()> {
+fn monitor_at(window: &WebviewWindow, position: PhysicalPosition<i32>) -> Result<Option<Monitor>> {
+    let target = window
+        .monitor_from_point(f64::from(position.x), f64::from(position.y))
+        .map_err(error)?;
+    if target.is_some() {
+        return Ok(target);
+    }
+    window.current_monitor().map_err(error)
+}
+
+fn fit_axis(origin: i32, window_size: u32, start: i32, available: u32) -> i32 {
+    let end = i64::from(start) + i64::from(available.saturating_sub(window_size));
+    i64::from(origin).clamp(i64::from(start), end) as i32
+}
+
+fn anchored_axis(icon: i32, icon_size: u32, panel_size: u32, start: i32, available: u32) -> i32 {
+    let forward = i64::from(start) + i64::from(available) - i64::from(icon);
+    let backward = i64::from(icon) + i64::from(icon_size) - i64::from(start);
+    let origin = if forward < i64::from(panel_size) && backward > forward {
+        (i64::from(icon) + i64::from(icon_size) - i64::from(panel_size)) as i32
+    } else {
+        icon
+    };
+    fit_axis(origin, panel_size, start, available)
+}
+
+fn fit_position(
+    position: PhysicalPosition<i32>,
+    size: PhysicalSize<u32>,
+    monitor: &Monitor,
+) -> PhysicalPosition<i32> {
+    let work = monitor.work_area();
+    PhysicalPosition::new(
+        fit_axis(position.x, size.width, work.position.x, work.size.width),
+        fit_axis(position.y, size.height, work.position.y, work.size.height),
+    )
+}
+
+fn place(window: &WebviewWindow, position: Option<(i32, i32)>, auto_hide: bool) -> Result<()> {
     if let Some((x, y)) = position {
-        let visible = window
-            .available_monitors()
+        let origin = PhysicalPosition::new(x, y);
+        if let Some(monitor) = window
+            .monitor_from_point(x.into(), y.into())
             .map_err(error)?
-            .iter()
-            .any(|monitor| {
-                let area = monitor.work_area();
-                let left = i64::from(area.position.x);
-                let top = i64::from(area.position.y);
-                let right = left + i64::from(area.size.width);
-                let bottom = top + i64::from(area.size.height);
-                let (x, y) = (i64::from(x), i64::from(y));
-                x >= left && x + 80 <= right && y >= top && y + 40 <= bottom
-            });
-        if visible {
+        {
+            let size = if auto_hide {
+                FLOATING_COMPACT.to_physical(monitor.scale_factor())
+            } else {
+                window.outer_size().map_err(error)?
+            };
             return window
-                .set_position(PhysicalPosition::new(x, y))
+                .set_position(fit_position(origin, size, &monitor))
                 .map_err(error);
         }
     }
@@ -313,16 +468,19 @@ fn place(window: &WebviewWindow, position: Option<(i32, i32)>) -> Result<()> {
 
 pub fn toggle_floating(app: &AppHandle) -> Result<()> {
     let desktop = app.state::<Desktop>();
-    let (position, pinned) = {
+    let (position, pinned, auto_hide) = {
         let prefs = desktop.floating.lock().map_err(error)?;
-        (prefs.position, prefs.always_on_top)
+        (
+            prefs.position,
+            prefs.always_on_top,
+            prefs.auto_hide_floating,
+        )
     };
     if let Some(window) = app.get_webview_window("floating") {
         if window.is_visible().map_err(error)? {
             save_position(app);
             return window.hide().map_err(error);
         }
-        place(&window, position)?;
         return window.show().map_err(error);
     }
     let window = WebviewWindowBuilder::new(app, "floating", WebviewUrl::App("index.html".into()))
@@ -337,16 +495,18 @@ pub fn toggle_floating(app: &AppHandle) -> Result<()> {
         .visible(false)
         .build()
         .map_err(error)?;
-    place(&window, position)?;
+    place(&window, position, auto_hide)?;
+    if auto_hide {
+        resize_floating(&window, true)?;
+    }
     let handle = app.clone();
     let floating = window.clone();
     window.on_window_event(move |event| match event {
-        WindowEvent::Moved(position) => {
-            let desktop = handle.state::<Desktop>();
-            if let Ok(mut prefs) = desktop.floating.lock() {
-                prefs.position = Some((position.x, position.y));
-                desktop.position_changed.store(true, Ordering::Relaxed);
-            }
+        WindowEvent::Moved(_) => {
+            handle
+                .state::<Desktop>()
+                .position_changed
+                .store(true, Ordering::Relaxed);
         }
         WindowEvent::CloseRequested { api, .. } => {
             api.prevent_close();
@@ -363,10 +523,32 @@ fn save_position(app: &AppHandle) {
     if !desktop.position_changed.swap(false, Ordering::Relaxed) {
         return;
     }
-    if let Ok(prefs) = desktop.floating.lock() {
+    let Some(window) = app.get_webview_window("floating") else {
+        return;
+    };
+    let Ok(layout) = desktop.layout.try_lock() else {
+        desktop.position_changed.store(true, Ordering::Relaxed);
+        return;
+    };
+    if let Ok(anchor) = layout.icon_position(&window)
+        && let Ok(mut prefs) = desktop.floating.lock()
+    {
+        prefs.position = Some((anchor.x, anchor.y));
         if let Err(err) = desktop.save(&prefs) {
             desktop.position_changed.store(true, Ordering::Relaxed);
             eprintln!("Unable to save floating window position: {err}");
         }
     }
+}
+
+#[cfg(test)]
+#[test]
+fn floating_panel_adapts_to_edges_and_offset_monitors() {
+    assert_eq!(anchored_axis(100, 56, 340, 0, 1920), 100);
+    assert_eq!(anchored_axis(1864, 56, 340, 0, 1920), 1580);
+    assert_eq!(anchored_axis(-56, 56, 340, -1280, 1280), -340);
+    assert_eq!(anchored_axis(-1280, 56, 340, -1280, 1280), -1280);
+    assert_eq!(anchored_axis(160, 56, 340, 0, 400), 60);
+    assert_eq!(anchored_axis(20, 56, 340, 0, 240), 0);
+    assert_eq!(fit_axis(-22, 56, -1280, 1280), -56);
 }

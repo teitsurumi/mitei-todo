@@ -65,6 +65,7 @@ export const api = {
   toggleFloating: () => invoke<void>("toggle_floating"),
   floatingSettings: (options: FloatingOptions) => invoke<void>("update_floating", { options }),
   resizeFloating: (compact: boolean) => invoke<void>("resize_floating", { compact }),
+  dragFloating: (phase: "start" | "move" | "end") => invoke<void>("drag_floating", { phase }),
   showMain: () => invoke<void>("show_main"),
   requestReminders: () => invoke<boolean>("request_reminders"),
 };
