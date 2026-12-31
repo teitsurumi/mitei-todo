@@ -120,18 +120,17 @@ export function FloatingPanel({ settings, children, feedback, showMain, hide }: 
   }
 
   return <div className="floating-window" data-compact={compact}
-    style={{ "--surface-opacity": (settings?.opacity ?? 90) / 100, "--reveal-delay": `${delay}s` } as CSSProperties}
+    style={{ "--surface-opacity": (settings?.opacity ?? 90) / 100 } as CSSProperties}
     onPointerEnter={() => setHovering(true)} onPointerLeave={() => setHovering(false)}>
     {compact ? <button type="button" className="floating-launcher" aria-label="展开悬浮窗"
-      data-counting={counting} data-held={pointerHeld}
+      data-active={interested} data-counting={counting} data-held={pointerHeld}
       title={`停留 ${delay} 秒展开悬浮窗，按住可拖动`}
       onPointerDown={startPointer} onPointerMove={movePointer} onPointerUp={endPointer}
       onPointerCancel={(event) => endPointer(event, true)} onLostPointerCapture={(event) => endPointer(event, true)}
       onClick={(event) => { if (event.detail === 0 && !gesture.current) setExpanded(true); }}>
       <span className="launcher-orb" aria-hidden="true">
-        <span className="launcher-track" />
-        <span className="launcher-progress" />
-        <span className="launcher-aperture" />
+        <span className="launcher-glint" />
+        <span className="launcher-crt" />
       </span>
     </button> : <>
       <header className="floating-header" data-tauri-drag-region>

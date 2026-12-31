@@ -1,6 +1,6 @@
 [package]
 name = "mitei-todo"
-version = "0.1.2"
+version = "0.1.3"
 description = "Offline personal task manager"
 edition = "2024"
 
