@@ -1,5 +1,7 @@
 # Mitei Todo
 
+[Release 0.1.4 Windows 安装包](https://github.com/teitsurumi/mitei-todo/releases/tag/0.1.4)
+
 Mitei Todo 是一款离线个人待办应用。可以快速记录任务、用清单整理待办、设置截止日期和系统提醒。任务和清单保存在本机，可通过 JSON 文件备份和恢复。
 
 ## Windows 使用说明

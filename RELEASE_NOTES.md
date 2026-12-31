@@ -1,7 +1,5 @@
 # Mitei Todo v0.1.4
 
-[Windows 安装包](https://github.com/teitsurumi/mitei-todo/releases/tag/0.1.4)
-
 这是 Mitei Todo 的首个 GitHub Release，面向 Windows x64。Mitei Todo 是一款离线待办应用，支持本地保存任务、系统提醒、桌面悬浮窗和备份恢复。本次发布汇总了 v0.1.0 至 v0.1.4 的开发变更。
 
 ## v0.1.4 新增功能
