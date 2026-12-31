@@ -1,3 +1,4 @@
+use crate::task_links::FileLink;
 use chrono::{NaiveDate, Utc};
 use rusqlite::{Connection, OpenFlags, OptionalExtension, params};
 use serde::{Deserialize, Serialize};
@@ -12,7 +13,7 @@ use uuid::Uuid;
 
 pub type Result<T> = std::result::Result<T, String>;
 const DB_NAME: &str = "mitei.sqlite3";
-const SCHEMA_VERSION: i64 = 2;
+const SCHEMA_VERSION: i64 = 3;
 const APP_ID: i64 = 0x4d495445;
 
 pub fn error(err: impl std::fmt::Display) -> String {
@@ -44,6 +45,8 @@ pub struct TaskFields {
     pub priority: u8,
     pub due_date: Option<String>,
     pub remind_at: Option<i64>,
+    #[serde(default)]
+    pub files: Vec<FileLink>,
 }
 
 impl TaskFields {
@@ -54,6 +57,9 @@ impl TaskFields {
         }
         if self.notes.chars().count() > 10_000 || self.priority > 3 {
             return Err("请检查备注长度或任务优先级。".into());
+        }
+        if self.files.iter().any(|file| !file.is_valid()) {
+            return Err("存在无效的本地文件链接。".into());
         }
         if let Some(date) = &self.due_date {
             let parsed = NaiveDate::parse_from_str(date, "%Y-%m-%d").map_err(error)?;
@@ -202,7 +208,7 @@ impl Database {
         if id != APP_ID || !(1..=SCHEMA_VERSION).contains(&version) {
             return Err("无法打开此 Mitei Todo 数据库，数据库格式或版本不匹配。".into());
         }
-        if version == 1 {
+        if version < SCHEMA_VERSION {
             let tx = connection
                 .transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)
                 .map_err(error)?;
@@ -215,6 +221,10 @@ impl Database {
                      ALTER TABLE lists ADD COLUMN color TEXT NOT NULL DEFAULT 'slate';",
                 )
                 .map_err(error)?;
+            }
+            if current <= 2 {
+                tx.execute_batch("ALTER TABLE tasks ADD COLUMN files TEXT NOT NULL DEFAULT '[]';")
+                    .map_err(error)?;
                 tx.pragma_update(None, "user_version", SCHEMA_VERSION)
                     .map_err(error)?;
             }
@@ -309,9 +319,13 @@ impl Database {
     }
 }
 
-const TASK_COLUMNS: &str = "id,title,notes,list_id,priority,due_date,remind_at,created_at,updated_at,completed_at,deleted_at";
+const TASK_COLUMNS: &str = "id,title,notes,list_id,priority,due_date,remind_at,created_at,updated_at,completed_at,deleted_at,files";
 
 fn parse_task(row: &rusqlite::Row<'_>) -> rusqlite::Result<Task> {
+    let files: String = row.get(11)?;
+    let files = serde_json::from_str(&files).map_err(|err| {
+        rusqlite::Error::FromSqlConversionFailure(11, rusqlite::types::Type::Text, Box::new(err))
+    })?;
     Ok(Task {
         id: row.get(0)?,
         fields: TaskFields {
@@ -321,6 +335,7 @@ fn parse_task(row: &rusqlite::Row<'_>) -> rusqlite::Result<Task> {
             priority: row.get(4)?,
             due_date: row.get(5)?,
             remind_at: row.get(6)?,
+            files,
         },
         created_at: row.get(7)?,
         updated_at: row.get(8)?,
@@ -392,12 +407,13 @@ pub fn save(conn: &Connection, id: Option<String>, mut fields: TaskFields) -> Re
         }
     }
     let stamp = now();
+    let files = serde_json::to_string(&fields.files).map_err(error)?;
     if let Some(id) = id {
         let count = conn
             .execute(
                 "UPDATE tasks SET title=?1,notes=?2,list_id=?3,priority=?4,due_date=?5,
             notified_at=CASE WHEN remind_at IS ?6 THEN notified_at ELSE NULL END,
-            remind_at=?6,updated_at=?7 WHERE id=?8 AND deleted_at IS NULL",
+            remind_at=?6,updated_at=?7,files=?8 WHERE id=?9 AND deleted_at IS NULL",
                 params![
                     fields.title,
                     fields.notes,
@@ -406,6 +422,7 @@ pub fn save(conn: &Connection, id: Option<String>, mut fields: TaskFields) -> Re
                     fields.due_date,
                     fields.remind_at,
                     stamp,
+                    files,
                     id
                 ],
             )
@@ -413,9 +430,9 @@ pub fn save(conn: &Connection, id: Option<String>, mut fields: TaskFields) -> Re
         ensure_updated(count)
     } else {
         conn.execute(
-            "INSERT INTO tasks(id,title,notes,list_id,priority,due_date,remind_at,created_at,updated_at)
-             VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?8)",
-            params![Uuid::new_v4().to_string(), fields.title, fields.notes, fields.list_id, fields.priority, fields.due_date, fields.remind_at, stamp],
+            "INSERT INTO tasks(id,title,notes,list_id,priority,due_date,remind_at,created_at,updated_at,files)
+             VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?8,?9)",
+            params![Uuid::new_v4().to_string(), fields.title, fields.notes, fields.list_id, fields.priority, fields.due_date, fields.remind_at, stamp, files],
         ).map_err(error)?;
         Ok(())
     }
@@ -529,10 +546,10 @@ pub fn import(conn: &mut Connection, backup: Backup) -> Result<Imported> {
             .map(|id| list_ids.get(id).ok_or("备份中的任务引用了缺失的清单。"))
             .transpose()?;
         result.tasks += tx.execute(
-            "INSERT INTO tasks(id,title,notes,list_id,priority,due_date,remind_at,created_at,updated_at,completed_at,deleted_at)
-             VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11) ON CONFLICT(id) DO NOTHING",
+            "INSERT INTO tasks(id,title,notes,list_id,priority,due_date,remind_at,created_at,updated_at,completed_at,deleted_at,files)
+             VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12) ON CONFLICT(id) DO NOTHING",
             params![task.id,fields.title,fields.notes,list,fields.priority,fields.due_date,fields.remind_at,
-                task.created_at,task.updated_at,task.completed_at,task.deleted_at],
+                task.created_at,task.updated_at,task.completed_at,task.deleted_at,serde_json::to_string(&fields.files).map_err(error)?],
         ).map_err(error)?;
     }
     tx.commit().map_err(error)?;
@@ -551,6 +568,7 @@ mod tests {
             priority: 3,
             due_date: Some("2027-01-02".into()),
             remind_at: Some(1_799_000_000_000),
+            files: Vec::new(),
         }
     }
 
@@ -568,7 +586,12 @@ mod tests {
             },
         )
         .unwrap();
-        save(&conn, None, sample(Some(list.clone()))).unwrap();
+        let mut fields = sample(Some(list.clone()));
+        fields.files = vec![FileLink {
+            name: "报告.pdf".into(),
+            target: r"C:\资料\报告.pdf".into(),
+        }];
+        save(&conn, None, fields.clone()).unwrap();
 
         let data = snapshot(&conn).unwrap();
         let task = &data.tasks[0];
@@ -597,7 +620,9 @@ mod tests {
         );
         assert!(snapshot(&restored).unwrap().tasks.is_empty());
         change_task(&restored, &task.id, TaskAction::Restore).unwrap();
-        assert_eq!(snapshot(&restored).unwrap().tasks[0].id, task.id);
+        let data = snapshot(&restored).unwrap();
+        assert_eq!(data.tasks[0].id, task.id);
+        assert_eq!(data.tasks[0].fields.files, fields.files);
     }
 
     #[test]
@@ -678,6 +703,47 @@ mod tests {
         fields.remind_at = None;
         save(&conn, Some(id), fields).unwrap();
         assert!(snapshot(&conn).unwrap().tasks[0].fields.remind_at.is_none());
+    }
+
+    #[test]
+    fn upgrades_version_two_tasks_and_backups_without_file_links() {
+        let dir = tempfile::tempdir().unwrap();
+        let mut old = Connection::open(dir.path().join(DB_NAME)).unwrap();
+        Database::create_schema(&mut old).unwrap();
+        old.execute_batch(
+            "ALTER TABLE lists ADD COLUMN icon TEXT NOT NULL DEFAULT 'folder';
+             ALTER TABLE lists ADD COLUMN color TEXT NOT NULL DEFAULT 'slate';
+             PRAGMA user_version=2;",
+        )
+        .unwrap();
+        let id = Uuid::new_v4().to_string();
+        let notes = "原任务备注 https://example.com";
+        old.execute("INSERT INTO tasks(id,title,notes,priority,created_at,updated_at) VALUES (?1,'旧任务',?2,0,1,1)", params![id, notes]).unwrap();
+        drop(old);
+
+        let conn = Database::init(dir.path(), dir.path())
+            .unwrap()
+            .open()
+            .unwrap();
+        let upgraded = snapshot(&conn).unwrap();
+        assert_eq!(upgraded.tasks[0].fields.notes, notes);
+        assert!(upgraded.tasks[0].fields.files.is_empty());
+
+        let mut backup = serde_json::to_value(export(&conn).unwrap()).unwrap();
+        backup["version"] = serde_json::json!(2);
+        backup["tasks"][0].as_object_mut().unwrap().remove("files");
+        let other = tempfile::tempdir().unwrap();
+        let mut target = Database::init(other.path(), other.path())
+            .unwrap()
+            .open()
+            .unwrap();
+        assert_eq!(
+            import(&mut target, serde_json::from_value(backup).unwrap())
+                .unwrap()
+                .tasks,
+            1
+        );
+        assert!(snapshot(&target).unwrap().tasks[0].fields.files.is_empty());
     }
 
     #[cfg(windows)]

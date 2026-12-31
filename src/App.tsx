@@ -1,10 +1,10 @@
-import { useEffect, useRef, useState } from "react";
+import { useEffect, useMemo, useRef, useState } from "react";
 import type { FormEvent, ReactNode } from "react";
 import { listen } from "@tauri-apps/api/event";
 import { getCurrentWindow } from "@tauri-apps/api/window";
 import {
-  ArrowDownUp, Bell, CalendarDays, Check, ChevronDown, CircleCheck, Clock, Flag,
-  Folder, Inbox, Menu, Plus, Search, Settings2, Sun, Trash2, X,
+  ArrowDownUp, Bell, CalendarDays, Check, ChevronDown, CircleCheck, Clock, FileText, Flag,
+  Folder, Inbox, Link2, Menu, Paperclip, Plus, Search, Settings2, Sun, Trash2, X,
 } from "lucide-react";
 import {
   api, floatingTimeline, formatDate, inView, localDate, localDateTime, priorityNames, sortedTasks,
@@ -16,6 +16,8 @@ import { FloatingPanel } from "./FloatingPanel";
 import { ListIcon, listColors, listIcons } from "./listAppearance";
 import { Modal } from "./Modal";
 import { SettingsPanel } from "./SettingsPanel";
+import { fileLinkKey, taskLinkKey, taskLinks, uniqueFiles } from "./taskLinks";
+import type { FileLink, TaskLink } from "./taskLinks";
 import "./App.css";
 
 const views = [
@@ -39,6 +41,9 @@ function TaskEditor({ task, lists, initial, busy, close, save, remove, feedback 
 }) {
   const [title, setTitle] = useState(task?.title ?? "");
   const [notes, setNotes] = useState(task?.notes ?? "");
+  const [files, setFiles] = useState<FileLink[]>(task?.files ?? []);
+  const [picking, setPicking] = useState(false);
+  const [pickerError, setPickerError] = useState("");
   const [listId, setList] = useState(task ? task.listId ?? "" : initial.listId ?? "");
   const [priority, setPriority] = useState(task?.priority ?? 0);
   const [dueDate, setDueDate] = useState(task?.dueDate ?? initial.dueDate ?? "");
@@ -46,21 +51,52 @@ function TaskEditor({ task, lists, initial, busy, close, save, remove, feedback 
   const [reminder, setReminder] = useState(originalReminder);
   const [hasDeadline, setHasDeadline] = useState(!!task?.dueDate || !!originalReminder);
   const legacyReminder = !task?.dueDate && !!originalReminder && reminder === originalReminder;
+  const detectedCount = useMemo(() => taskLinks(notes, []).length, [notes]);
+
+  async function pickFiles() {
+    if (busy || picking) return;
+    setPicking(true);
+    setPickerError("");
+    try {
+      const selected = await api.pickTaskFiles();
+      setFiles((previous) => uniqueFiles([...previous, ...selected]));
+    } catch (err) {
+      setPickerError(String(err));
+    } finally {
+      setPicking(false);
+    }
+  }
 
   function submit(event: FormEvent) {
     event.preventDefault();
-    if (!title.trim() || busy || (hasDeadline && !dueDate && !legacyReminder)) return;
+    if (!title.trim() || busy || picking || (hasDeadline && !dueDate && !legacyReminder)) return;
     save(task?.id ?? null, {
-      title, notes, listId: listId || null, priority, dueDate: hasDeadline && dueDate ? dueDate : null,
+      title, notes, files, listId: listId || null, priority, dueDate: hasDeadline && dueDate ? dueDate : null,
       remindAt: hasDeadline && reminder ? (reminder === originalReminder ? task?.remindAt ?? null : new Date(reminder).getTime()) : null,
     });
   }
 
   return (
-    <Modal label={task ? "编辑任务" : "新建任务"} close={close} feedback={feedback}>
+    <Modal label={task ? "编辑任务" : "新建任务"} close={() => { if (!picking) close(); }} feedback={feedback}>
       <form className="editor" onSubmit={submit}>
         <label>标题<input autoFocus required maxLength={160} value={title} onChange={(event) => setTitle(event.target.value)} placeholder="要做什么？" /></label>
-        <label>备注<textarea rows={6} maxLength={10000} value={notes} onChange={(event) => setNotes(event.target.value)} placeholder="添加细节（可选）" /></label>
+        <div className="editor-notes">
+          <label>备注<textarea rows={6} maxLength={10000} value={notes} onChange={(event) => setNotes(event.target.value)} placeholder="添加细节，或粘贴网页链接和本地文件路径" /></label>
+          <div className="note-links-toolbar">
+            <button type="button" className="button secondary" disabled={busy || picking} onClick={() => void pickFiles()}>
+              <Paperclip size={15} />添加文件链接
+            </button>
+            {detectedCount > 0 && <span aria-live="polite">已识别 {detectedCount} 个备注链接</span>}
+          </div>
+          {pickerError && <p className="note-link-error" role="alert">{pickerError}</p>}
+          {files.length > 0 && <ul className="picked-file-links" aria-label="已添加的文件链接">
+            {files.map((file) => <li key={fileLinkKey(file.target)}>
+              <FileText size={14} /><span title={file.target}>{file.name}</span>
+              <button type="button" className="icon-button" aria-label={`移除 ${file.name}`} disabled={busy || picking}
+                onClick={() => setFiles((previous) => previous.filter((entry) => entry.target !== file.target))}><X size={14} /></button>
+            </li>)}
+          </ul>}
+        </div>
         <div className="form-grid">
           <label>清单<select value={listId} onChange={(event) => setList(event.target.value)}>
             <option value="">收件箱</option>
@@ -77,21 +113,23 @@ function TaskEditor({ task, lists, initial, busy, close, save, remove, feedback 
           <label>系统提醒（可选）<input type="datetime-local" value={reminder} onChange={(event) => setReminder(event.target.value)} /></label>
         </div>}
         <div className="dialog-actions">
-          {task && <button type="button" className="text-danger" disabled={busy} onClick={() => remove(task)}><Trash2 size={16} /> 删除</button>}
-          <button type="button" className="button secondary push-right" onClick={close} disabled={busy}>取消</button>
-          <button type="submit" className="button primary" disabled={busy || !title.trim()}>保存任务</button>
+          {task && <button type="button" className="text-danger" disabled={busy || picking} onClick={() => remove(task)}><Trash2 size={16} /> 删除</button>}
+          <button type="button" className="button secondary push-right" onClick={close} disabled={busy || picking}>取消</button>
+          <button type="submit" className="button primary" disabled={busy || picking || !title.trim()}>保存任务</button>
         </div>
       </form>
     </Modal>
   );
 }
 
-function TaskRow({ task, list, today, busy, edit, toggle }: {
+function TaskRow({ task, list, today, busy, edit, toggle, remove, openLink }: {
   task: Task; list?: TaskList; today: string; busy: boolean; edit: () => void; toggle: () => void;
+  remove: () => void; openLink: (link: TaskLink) => void;
 }) {
   const completed = task.completedAt !== null;
   const overdue = !completed && task.dueDate !== null && task.dueDate < today;
   const createdDate = localDate(new Date(task.createdAt));
+  const links = useMemo(() => taskLinks(task.notes, task.files), [task.notes, task.files]);
   return (
     <li className={`task-row ${completed ? "is-complete" : ""}`}>
       <button className="task-check" type="button" disabled={busy} aria-label={`${completed ? "重新打开" : "完成"} ${task.title}`} aria-pressed={completed} onClick={toggle}>{completed && <Check size={14} />}</button>
@@ -106,6 +144,16 @@ function TaskRow({ task, list, today, busy, edit, toggle }: {
           {task.priority > 0 && <span className={`priority-${task.priority}`}><Flag size={13} />{priorityNames[task.priority]}</span>}
         </span>
       </button>
+      {links.length > 0 && <ul className="task-links" aria-label={`${task.title}的链接`} tabIndex={links.length > 1 ? 0 : undefined}>
+        {links.map((link) => <li key={taskLinkKey(link)}>
+          <button type="button" className="task-link" title={link.target} disabled={busy}
+            aria-label={`打开${link.kind === "file" ? "文件" : "网页"} ${link.name}`} onClick={() => openLink(link)}>
+            {link.kind === "file" ? <FileText size={14} /> : <Link2 size={14} />}<span>{link.name}</span>
+          </button>
+        </li>)}
+      </ul>}
+      <button type="button" className="icon-button task-delete" aria-label={`删除任务 ${task.title}`}
+        title="删除任务" disabled={busy} onClick={remove}><Trash2 size={16} /></button>
     </li>
   );
 }
@@ -124,6 +172,7 @@ function App() {
   const [today, setToday] = useState(localDate);
   const [entry, setEntry] = useState("");
   const [editor, setEditor] = useState<{ task: Task | null } | null>(null);
+  const [deleteTarget, setDeleteTarget] = useState<Task | null>(null);
   const [settingsOpen, setSettingsOpen] = useState(false);
   const [listOpen, setListOpen] = useState(false);
   const [listName, setListName] = useState("");
@@ -226,7 +275,7 @@ function App() {
     const title = entry.trim();
     if (!title) return;
     void run(async () => {
-      const result = await api.save(null, { ...initial, dueDate: null, title, notes: "", priority: 0, remindAt: null });
+      const result = await api.save(null, { ...initial, dueDate: null, title, notes: "", files: [], priority: 0, remindAt: null });
       setEntry("");
       await reload();
       return result.warning ?? (searching || (!activeList && view !== "inbox") ? "任务已添加到收件箱。" : undefined);
@@ -238,6 +287,7 @@ function App() {
       const result = await api.action(task.id, action);
       await reload();
       if (action === "delete") {
+        setDeleteTarget(null);
         setEditor(null);
         setNotice({ message: result.warning ?? "任务已删除。", undo: task.id });
         return;
@@ -249,7 +299,8 @@ function App() {
   const rows = tasks.map((task) => <TaskRow key={task.id} task={task} today={today} busy={busy}
     list={task.listId ? listById.get(task.listId) : undefined}
     edit={() => { if (!floating) setEditor({ task }); else void run(() => api.showMain()); }}
-    toggle={() => act(task, task.completedAt === null ? "complete" : "reopen")} />);
+    toggle={() => act(task, task.completedAt === null ? "complete" : "reopen")}
+    remove={() => setDeleteTarget(task)} openLink={(link) => void run(() => api.openTaskLink(link))} />);
   const empty = <div className="empty">
     <span className="empty-icon">{floating ? <Clock size={26} /> : searching ? <Search size={26} /> : currentView ? <currentView.icon size={26} /> : <Folder size={26} />}</span>
     <h2>{blank[0]}</h2>{!floating && <p>{blank[1]}</p>}
@@ -272,9 +323,19 @@ function App() {
     <button className="icon-button" aria-label="关闭提示" onClick={() => setNotice(null)}><X size={16} /></button>
   </div>;
 
-  if (floating) return <FloatingPanel settings={settings} feedback={toast}
+  const confirmDelete = deleteTarget && <Modal label="删除任务" feedback={notice?.error ? toast : null}
+    close={() => { if (!busy) setDeleteTarget(null); }}>
+    <p className="delete-message">确定删除「{deleteTarget.title}」吗？</p>
+    <div className="dialog-actions">
+      <button type="button" className="button secondary push-right" autoFocus disabled={busy} onClick={() => setDeleteTarget(null)}>取消</button>
+      <button type="button" className="button danger" disabled={busy} onClick={() => act(deleteTarget, "delete")}>确认删除</button>
+    </div>
+  </Modal>;
+
+  if (floating) return <FloatingPanel settings={settings} feedback={deleteTarget ? null : toast}
     showMain={() => void run(() => api.showMain())} hide={() => void run(() => api.toggleFloating())}>
     {taskArea}
+    {confirmDelete}
   </FloatingPanel>;
 
   function navLink(item: typeof views[number]) {
@@ -335,8 +396,8 @@ function App() {
         </div>
       </main>
       <nav className="mobile-tabs" aria-label="常用视图">{views.map(navLink)}</nav>
-      {editor && <TaskEditor task={editor.task} lists={snapshot.lists} initial={initial} busy={busy} feedback={toast}
-        close={() => { if (!busy) setEditor(null); }} remove={(task) => act(task, "delete")}
+      {editor && <TaskEditor task={editor.task} lists={snapshot.lists} initial={initial} busy={busy} feedback={deleteTarget ? null : toast}
+        close={() => { if (!busy) setEditor(null); }} remove={setDeleteTarget}
         save={(id, fields) => void run(async () => {
           const result = await api.save(id, fields);
           setEditor(null);
@@ -384,7 +445,8 @@ function App() {
       </Modal>}
       {settingsOpen && <SettingsPanel settings={settings} busy={busy} feedback={toast} close={() => { if (!busy) setSettingsOpen(false); }}
         run={(work) => void run(work)} reload={async () => { await reloadSettings(); await reload(); }} />}
-      {!editor && !settingsOpen && !listOpen && toast}
+      {confirmDelete}
+      {!editor && !settingsOpen && !listOpen && !deleteTarget && toast}
     </div>
   );
 }

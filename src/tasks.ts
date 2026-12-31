@@ -1,4 +1,5 @@
 import { invoke } from "@tauri-apps/api/core";
+import type { FileLink, TaskLink } from "./taskLinks";
 
 export interface Fields {
   title: string;
@@ -7,6 +8,7 @@ export interface Fields {
   priority: number;
   dueDate: string | null;
   remindAt: number | null;
+  files: FileLink[];
 }
 
 export interface Task extends Fields {
@@ -56,6 +58,8 @@ export const api = {
   load: () => invoke<Snapshot>("load_tasks"),
   settings: () => invoke<Settings>("get_settings"),
   save: (id: string | null, fields: Fields) => invoke<Outcome<null>>("save_task", { id, fields }),
+  pickTaskFiles: () => invoke<FileLink[]>("pick_task_files"),
+  openTaskLink: (link: TaskLink) => invoke<void>("open_task_link", { kind: link.kind, target: link.target }),
   action: (id: string, action: TaskAction) => invoke<Outcome<null>>("change_task", { id, action }),
   addList: (name: string, appearance: Pick<TaskList, "icon" | "color">) => invoke<Outcome<string>>("add_list", { name, appearance }),
   exportBackup: () => invoke<boolean>("backup_export"),

@@ -1,4 +1,5 @@
 mod db;
+mod task_links;
 #[cfg(windows)]
 mod windows;
 
@@ -340,11 +341,18 @@ pub fn run() {
     #[cfg(windows)]
     let builder = windows::plugins(builder);
     #[cfg(target_os = "android")]
-    let builder = builder.plugin(mitei_android_reminders::init());
+    let builder = builder
+        .plugin(mitei_android_reminders::init())
+        .plugin(mitei_android_reminders::init_task_files());
 
     builder
         .plugin(tauri_plugin_fs::init())
         .plugin(tauri_plugin_dialog::init())
+        .plugin(
+            tauri_plugin_opener::Builder::new()
+                .open_js_links_on_click(false)
+                .build(),
+        )
         .setup(|app| {
             let config = app.path().app_config_dir()?;
             let data = app.path().app_local_data_dir()?;
@@ -371,6 +379,8 @@ pub fn run() {
         .invoke_handler(tauri::generate_handler![
             load_tasks,
             save_task,
+            task_links::pick_task_files,
+            task_links::open_task_link,
             change_task,
             add_list,
             backup_export,

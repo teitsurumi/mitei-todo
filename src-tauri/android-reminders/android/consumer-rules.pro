@@ -1,3 +1,5 @@
 -keep class app.mitei.reminders.ReminderPlugin { *; }
 -keep class app.mitei.reminders.ReminderPayload { *; }
 -keep class app.mitei.reminders.ReminderArgs { *; }
+-keep class app.mitei.reminders.TaskFilesPlugin { *; }
+-keep class app.mitei.reminders.OpenTaskFileArgs { *; }
